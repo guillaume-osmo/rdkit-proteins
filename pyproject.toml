@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rdkit-proteins"
+version = "0.1.0"
+description = "Load protein PDB files into RDKit with correct bonds, bond orders and formal charges, from the wwPDB Chemical Component Dictionary"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["rdkit", "pdb", "protein", "cheminformatics", "ccd", "partial charges"]
+dependencies = ["rdkit", "numpy"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/guillaume-osmo/rdkit-proteins"
+
+[tool.setuptools.packages.find]
+include = ["rdkit_proteins*"]
+
+[tool.setuptools.package-data]
+rdkit_proteins = ["templates/*.json"]
