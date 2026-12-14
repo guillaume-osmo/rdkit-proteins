@@ -49,7 +49,8 @@ from pathlib import Path
 
 import numpy as np
 from rdkit import Chem
-from rdkit.Chem import AllChem
+
+from rdkit_proteins.peoe import peoe_charges
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "peptide_components.json"
 
@@ -64,11 +65,11 @@ BOND_TYPES = {
     4.0: Chem.BondType.QUADRUPLE,
 }
 
-# Gasteiger has no parameters for these. Because the algorithm iterates over the
-# whole molecule, one untypeable atom returns NaN for *every* atom -- so this is
-# not a local problem. Selenomethionine is a methionine surrogate, so sulfur is
-# a sound stand-in for the charge pass; the element the caller sees is untouched.
-CHARGE_SUBSTITUTIONS = {34: 16}  # Se -> S
+# Charges come from `rdkit_proteins.peoe`, which carries the parameter table in
+# Python so the elements RDKit has no parameters for can be handled instead of
+# ending the run. Selenium is charged as selenium now rather than masquerading
+# as sulfur, and a transition metal becomes a reported boundary rather than a
+# NaN that spreads to every atom in the structure. See that module's docstring.
 
 
 @dataclass(frozen=True)
@@ -232,28 +233,17 @@ def load_pdb(path: str | Path, templates: dict | None = None):
 
 
 def gasteiger_charges(mol) -> np.ndarray | None:
-    """Gasteiger partial charges, or ``None`` if any atom comes back non-finite."""
+    """Gasteiger partial charges, or ``None`` if any atom comes back non-finite.
 
-    working = mol
-    if any(a.GetAtomicNum() in CHARGE_SUBSTITUTIONS for a in mol.GetAtoms()):
-        working = Chem.Mol(mol)
-        for atom in working.GetAtoms():
-            replacement = CHARGE_SUBSTITUTIONS.get(atom.GetAtomicNum())
-            if replacement is not None:
-                atom.SetAtomicNum(replacement)
-        try:
-            working.UpdatePropertyCache(strict=False)
-        except Exception:
-            return None
-    try:
-        AllChem.ComputeGasteigerCharges(working)
-    except Exception:
-        return None
-    values = np.array([
-        a.GetDoubleProp("_GasteigerCharge") if a.HasProp("_GasteigerCharge") else np.nan
-        for a in working.GetAtoms()
-    ])
-    return values if np.all(np.isfinite(values)) else None
+    A structure that loaded now keeps its charges even when it contains an
+    element Gasteiger was never parameterised for: see
+    :func:`rdkit_proteins.peoe.peoe_charges`, which this delegates to, and which
+    returns the same numbers RDKit does wherever RDKit returns numbers at all.
+    Call that directly for the report of which atoms needed which tier.
+    """
+
+    charges, report = peoe_charges(mol)
+    return charges if report.ok else None
 
 
 def fold_hydrogen_charges(mol, charges: np.ndarray) -> np.ndarray:
