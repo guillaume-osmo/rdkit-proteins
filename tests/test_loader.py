@@ -11,12 +11,15 @@ import numpy as np
 import pytest
 from rdkit import Chem
 
+from rdkit.Chem import AllChem, rdPartialCharges
+
 from rdkit_proteins import (
     assign_formal_charges,
     fold_hydrogen_charges,
     gasteiger_charges,
     load_pdb,
     load_templates,
+    peoe_charges,
 )
 
 # A glycine and an aspartate, the aspartate deprotonated (no HD2), with the
@@ -46,10 +49,63 @@ END
 """
 
 
+# A selenomethionine and a zinc ion: the two atom classes Gasteiger has no
+# parameters for, and the two the PDB is full of. Selenium is covered by fitted
+# parameters; zinc is a boundary. The ion sits 8 A away and unbonded, which is
+# how the PDB stores most metals.
+PDB_SE_ZN = """\
+ATOM      1  N   MSE A   1      -2.372  -1.634   0.884  1.00  0.00           N
+ATOM      2  H   MSE A   1      -1.680  -2.348   1.197  1.00  0.00           H
+ATOM      3  H2  MSE A   1      -2.932  -1.932   0.075  1.00  0.00           H
+ATOM      4  CA  MSE A   1      -1.569  -0.430   0.575  1.00  0.00           C
+ATOM      5  HA  MSE A   1      -1.440   0.075   1.559  1.00  0.00           H
+ATOM      6  CB  MSE A   1      -0.213  -0.849   0.095  1.00  0.00           C
+ATOM      7  HB2 MSE A   1       0.263  -1.383   0.967  1.00  0.00           H
+ATOM      8  HB3 MSE A   1      -0.275  -1.616  -0.709  1.00  0.00           H
+ATOM      9  CG  MSE A   1       0.691   0.287  -0.245  1.00  0.00           C
+ATOM     10  HG2 MSE A   1       0.278   0.928  -1.050  1.00  0.00           H
+ATOM     11  HG3 MSE A   1       0.886   0.900   0.655  1.00  0.00           H
+ATOM     12 SE   MSE A   1       2.415  -0.407  -0.839  1.00  0.00          SE
+ATOM     13  CE  MSE A   1       3.829   0.794  -0.291  1.00  0.00           C
+ATOM     14  HE1 MSE A   1       4.163   1.413  -1.159  1.00  0.00           H
+ATOM     15  HE2 MSE A   1       3.424   1.467   0.481  1.00  0.00           H
+ATOM     16  HE3 MSE A   1       4.671   0.190   0.128  1.00  0.00           H
+ATOM     17  C   MSE A   1      -2.315   0.433  -0.367  1.00  0.00           C
+ATOM     18  O   MSE A   1      -3.421   0.015  -0.791  1.00  0.00           O
+ATOM     19  OXT MSE A   1      -1.886   1.664  -0.816  1.00  0.00           O
+ATOM     20  HXT MSE A   1      -2.516   2.433  -1.001  1.00  0.00           H
+HETATM   21 ZN    ZN A 101       5.628  -1.634   0.884  1.00  0.00          ZN
+END
+"""
+
+PERCEPTION_ONLY = (
+    Chem.SanitizeFlags.SANITIZE_SYMMRINGS
+    | Chem.SanitizeFlags.SANITIZE_SETAROMATICITY
+    | Chem.SanitizeFlags.SANITIZE_SETCONJUGATION
+    | Chem.SanitizeFlags.SANITIZE_SETHYBRIDIZATION
+)
+
+
+def _perceive(smiles: str):
+    """A molecule perceived the way the loader perceives a protein."""
+
+    mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    mol.UpdatePropertyCache(strict=False)
+    Chem.SanitizeMol(mol, PERCEPTION_ONLY, catchErrors=True)
+    return mol
+
+
 @pytest.fixture(scope="module")
 def structure(tmp_path_factory) -> str:
     path = tmp_path_factory.mktemp("pdb") / "gly_asp.pdb"
     path.write_text(PDB)
+    return str(path)
+
+
+@pytest.fixture(scope="module")
+def selenium_structure(tmp_path_factory) -> str:
+    path = tmp_path_factory.mktemp("pdb") / "mse_zn.pdb"
+    path.write_text(PDB_SE_ZN)
     return str(path)
 
 
@@ -130,6 +186,138 @@ def test_charges_are_finite_and_fold_onto_heavy_atoms(structure):
     assert np.allclose(folded[hydrogens], 0.0)
     # Folding moves charge, it does not create or destroy it.
     assert np.isclose(folded.sum(), charges.sum(), atol=1e-8)
+
+
+def test_charges_match_rdkit_where_rdkit_has_parameters(structure):
+    """The parameter table is vendored, so prove it is still RDKit's table.
+
+    Restricted to the published parameters, every charge must be the number
+    RDKit computes. Any later deviation is then the extension, not a
+    transcription error.
+    """
+
+    mol, _ = load_pdb(structure)
+    # backend="python" so this compares the two implementations rather than
+    # letting the fast path hand the work straight back to RDKit.
+    ours, report = peoe_charges(mol, extend=False, backend="python")
+    assert report.exact, "this structure should need no extension and no boundary"
+
+    reference = Chem.Mol(mol)
+    rdPartialCharges.ComputeGasteigerCharges(reference, 12, True)
+    theirs = np.array(
+        [a.GetDoubleProp("_GasteigerCharge") for a in reference.GetAtoms()]
+    )
+    assert np.abs(ours - theirs).max() < 1e-12
+
+
+def test_selenomethionine_is_charged_as_selenium(selenium_structure):
+    """MSE used to borrow sulfur's parameters; it now has its own."""
+
+    mol, report = load_pdb(selenium_structure)
+    assert report.ok, report.error
+    charges, charge_report = peoe_charges(mol)
+
+    assert np.all(np.isfinite(charges))
+    assert "Se-sp3" in charge_report.extended_modes
+    assert charge_report.extended == 1
+    assert not charge_report.provisional_elements
+
+    selenium = next(a.GetIdx() for a in mol.GetAtoms() if a.GetSymbol() == "Se")
+    assert charges[selenium] < 0.0, "selenium is the electronegative end of C-Se-C"
+
+
+def test_metal_is_a_reported_boundary_not_a_nan(selenium_structure):
+    """The regression: one untypeable atom used to cost every charge."""
+
+    mol, _ = load_pdb(selenium_structure)
+    charges, report = peoe_charges(mol)
+
+    zinc = next(a.GetIdx() for a in mol.GetAtoms() if a.GetSymbol() == "Zn")
+    assert report.ok and report.nonfinite == 0
+    assert np.all(np.isfinite(charges))
+    assert zinc in report.boundary_indices
+    assert report.boundary_elements == frozenset({"Zn"})
+
+    # RDKit, given the same molecule, loses every atom rather than one.
+    reference = Chem.Mol(mol)
+    try:
+        AllChem.ComputeGasteigerCharges(reference)
+        theirs = np.array([
+            a.GetDoubleProp("_GasteigerCharge") if a.HasProp("_GasteigerCharge") else np.nan
+            for a in reference.GetAtoms()
+        ])
+        assert not np.all(np.isfinite(theirs)), (
+            "RDKit now handles this element; the boundary tier may be retired for it"
+        )
+    except ValueError:
+        pass  # Older behaviour: it raises instead of returning NaN.
+
+    # A disconnected ion cannot touch the rest, so removing it changes nothing.
+    editable = Chem.RWMol(mol)
+    editable.RemoveAtom(zinc)
+    without = editable.GetMol()
+    without.UpdatePropertyCache(strict=False)
+    Chem.SanitizeMol(without, PERCEPTION_ONLY, catchErrors=True)
+    alone, _ = peoe_charges(without)
+    kept = [i for i in range(mol.GetNumAtoms()) if i != zinc]
+    assert np.array_equal(charges[kept], alone)
+
+
+def test_bare_metal_ion_keeps_its_formal_charge():
+    """Tier 3 is exact, not approximate, for the way the PDB stores metals.
+
+    An unbonded ion has no neighbours and no implicit hydrogens, so the
+    iteration never reaches it and the formal-charge seed is the answer.
+    """
+
+    for smiles, expected in (("[Zn+2]", 2.0), ("[Fe+3]", 3.0), ("[Mn+2]", 2.0)):
+        charges, report = peoe_charges(Chem.MolFromSmiles(smiles))
+        assert charges[0] == pytest.approx(expected, abs=1e-12), smiles
+        assert report.boundary_indices == (0,)
+
+
+def test_untypeable_element_cannot_influence_any_other_atom():
+    """The leak property: which untypeable metal it is must not matter.
+
+    Zeroed parameters would not give this -- a zero ``ionX`` lands in every
+    neighbour's denominator. Only removing the bonds from the equalisation does.
+    """
+
+    template = "c1ccc(cc1)C(=O)Nc1ccccc1[{}]n1ccccc1"
+    charges = []
+    for metal in ("Co", "Hg", "Cd", "Ni"):
+        mol = _perceive(template.format(metal))
+        values, report = peoe_charges(mol)
+        assert report.ok and np.all(np.isfinite(values))
+        assert report.boundary_elements == frozenset({metal})
+        metal_index = next(a.GetIdx() for a in mol.GetAtoms() if a.GetSymbol() == metal)
+        charges.append(np.delete(values, metal_index))
+    for other in charges[1:]:
+        assert np.array_equal(charges[0], other)
+
+
+def test_arsenic_and_phosphate_are_charged_rather_than_refused():
+    """Cacodylate and a phosphorylated residue, the other two gaps.
+
+    RDKit has no arsenic at all, and only phosphine parameters for phosphorus,
+    so a phosphate falls back to a mode that is wrong by more than 1 e.
+    """
+
+    cacodylate = Chem.AddHs(Chem.MolFromSmiles("C[As](C)(=O)O"))
+    charges, report = peoe_charges(cacodylate)
+    arsenic = next(a.GetIdx() for a in cacodylate.GetAtoms() if a.GetSymbol() == "As")
+    assert np.all(np.isfinite(charges))
+    assert charges[arsenic] > 0.0, "arsenic is the electropositive centre"
+    assert "As-aso2" in report.extended_modes
+
+    phosphoserine = Chem.AddHs(Chem.MolFromSmiles("N[C@@H](COP(=O)(O)O)C(=O)O"))
+    charges, report = peoe_charges(phosphoserine)
+    assert "P-po4" in report.extended_modes
+    base, _ = peoe_charges(phosphoserine, extend=False)
+    phosphorus = next(a.GetIdx() for a in phosphoserine.GetAtoms() if a.GetSymbol() == "P")
+    assert charges[phosphorus] - base[phosphorus] > 0.5, (
+        "the P(V) mode should correct the phosphine fallback substantially"
+    )
 
 
 def test_formal_charge_rule_is_read_from_valence():
