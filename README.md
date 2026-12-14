@@ -105,13 +105,85 @@ recovered by deleting bonds, and the 8% of files here containing residues
 outside its 20-residue table (TPO, SEP, PTR, MSE, KCX, LLP, CME) have no entry
 to check against.
 
-One number favours it and is reported as measured: Gasteiger charges came back
-finite on 100% of its molecules against 98.8% of ours — but over the 227 it
-loaded, not the same set. Ours includes selenomethionine and cacodylate
-structures it never reached. Gasteiger has no parameters for Se or As, and since
-the algorithm iterates over the whole molecule a single untypeable atom returns
-NaN for every atom. Se is mapped to S for the charge pass only; As is not
-guessed at.
+One number used to favour it and was reported as measured: Gasteiger charges came
+back finite on 100% of its molecules against 98.8% of ours — but over the 227 it
+loaded, not the same set. Ours includes the selenomethionine and cacodylate
+structures it never reached, and those were the 1.2%. That gap is now closed;
+see below.
+
+## Charges on the atoms a protein actually contains
+
+Gasteiger has no parameters for selenium, arsenic or any transition metal, and
+because PEOE equalises electronegativity across the whole molecule, one
+untypeable atom does not fail locally — it returns NaN for **every** atom. On
+COX-2 `5KIR`, the two cobalt atoms of a cobalt-protoporphyrin make 264 of 18,167
+atoms non-finite, and `AllChem.ComputeGasteigerCharges` therefore gives nothing
+usable for a structure that loaded perfectly.
+
+The obvious fix does not work, and it is worth saying why. The iteration updates
+each atom from its neighbours:
+
+```
+dq += dx / (sgn * (ionX[i] - ionX[j]) + ionX[j])
+```
+
+`ionX` is `a + b + c`, and an element with no parameters has `ionX == 0`. That
+zero sits in the denominator for every *neighbour* of the untypeable atom, so
+giving a metal zeroed parameters is not a neutral fallback — it is the thing that
+produces the NaN. The atom's **bonds** have to leave the equalisation, not just
+its parameters.
+
+`rdkit_proteins.peoe` sorts every atom into one of three tiers and reports which:
+
+| tier | atoms | charges |
+|---|---|---|
+| **parameterised** | the published Gasteiger-Marsili table | identical to RDKit |
+| **extended** | Se, As, B, P(V) | parameters fitted to QM references |
+| **boundary** | transition metals | formal charge; bonds cut from the equalisation |
+
+```python
+from rdkit_proteins import load_pdb, peoe_charges
+
+mol, _ = load_pdb("5kir.pdb")
+charges, report = peoe_charges(mol)
+assert report.ok                               # all 18,167 finite
+report.boundary_elements                       # frozenset({'Co'})
+report.extended_modes                          # frozenset({'P-po4'})
+```
+
+Selenium is now charged as selenium rather than borrowing sulfur's parameters,
+and phosphoserine, phosphothreonine and phosphotyrosine get P(V) parameters
+instead of the phosphine fallback they shared with a phosphine. The extension
+parameters were fitted against QM, not guessed: Se and As to Espaloma,
+cross-checked against GFN2-xTB (r = 0.97 and 0.95, better than the covered-atom
+baseline of 0.93 for C/N/O/S), held-out MAE 0.058 e and 0.059 e; boron to PM6,
+corroborated by g-xTB, 0.048 e; P(V) five-fold held-out 0.093 e over 496
+molecules against 1.18 e for the fallback it replaces. Four Se/As oxo modes rest
+on a single training example each and are flagged in
+`ChargeReport.provisional_elements` rather than presented as validated.
+
+The parameter table is vendored in Python so the extra elements can be reached
+at all, which puts the burden on it to still *be* RDKit's table. On `5KIR` with
+the cobalt removed — 18,165 atoms — the Python implementation restricted to the
+published parameters agrees with `ComputeGasteigerCharges` to a maximum absolute
+difference of 1.11e-16, with no atom differing by more than 1e-12. With the
+extension enabled, exactly 30 atoms move: the 6 phosphate phosphorus atoms and
+their oxygens, by up to 0.698 e, which is the P(V) correction and nothing else.
+
+Because that tier *is* RDKit's algorithm, a molecule needing nothing more is
+handed to RDKit's C++ rather than looped in Python: 0.16 s against 2.23 s on
+those 18,165 atoms, agreeing exactly. The Python path runs only where RDKit
+would return NaN. `backend="python"` forces it, which is how the parity test
+above compares the two implementations instead of comparing RDKit with itself.
+
+No parameter is invented for a metal. A covalently bound metal — a cobalt in a
+porphyrin, a tetrahedral catalytic zinc — is a boundary, which means the charge
+flow *through* that atom is missing rather than wrong, and
+`ChargeReport.boundary_indices` names the atoms so a caller can decide whether
+that matters. For the disconnected monatomic ion the PDB usually stores, the
+tier is not an approximation at all: the atom has no neighbours and no implicit
+hydrogens, so the iteration never touches it and it keeps its formal charge. A
+bare Zn(2+) comes out at exactly +2.
 
 ## Validation
 
@@ -128,6 +200,10 @@ survives. Three checks, run against the real archive:
   and returns finite, wrong charges. Measured here: 0.0000% median **and
   maximum**. `LoadReport.isolated_heavy_fraction` exposes it so callers can
   assert on it.
+- **No charge leaks from an untypeable atom.** On `5KIR`, replacing the cobalt
+  with mercury, cadmium or nickel leaves all 18,165 other charges bit-identical:
+  which untypeable metal it is cannot be observed anywhere else in the
+  structure. Zeroed parameters would not give this.
 
 ## Regenerating the templates
 
